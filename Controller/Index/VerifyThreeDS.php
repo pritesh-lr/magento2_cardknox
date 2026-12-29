@@ -16,6 +16,8 @@ use Magento\Quote\Model\QuoteManagement;
 use Magento\Payment\Model\Method\Logger;
 use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\AmountMismatchHandler;
 use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\AuthorizedAmountValidator;
+use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\VerifiedAuthorization;
+use CardknoxDevelopment\Cardknox\Model\Ui\ConfigProvider;
 
 class VerifyThreeDS extends Action implements HttpPostActionInterface
 {
@@ -304,28 +306,49 @@ class VerifyThreeDS extends Action implements HttpPostActionInterface
             );
         }
 
-        $this->_checkoutSession->setSkipValidation(true);
-
-        // Set the custom reserved order ID and save the quote
-        $quote->setReservedOrderId($response['xInvoice']);
-        $payment = $quote->getPayment();
-        /** @var $payment \Magento\Sales\Model\Order\Payment */
-        $payment->setTransactionId($response["xRefNum"]);
-        $payment->setLastTransId($response["xRefNum"]);
-        $payment->setIsTransactionClosed(false);
-        // Set payment additional information
-        foreach ($this->additionalInformationMapping as $item) {
-            if (!isset($response[$item])) {
-                continue;
-            }
-            $payment->setAdditionalInformation($item, $response[$item]);
+        $invoice = $this->extractNonEmptyIdentifier($response['xInvoice'] ?? null);
+        $refNum = $this->extractNonEmptyIdentifier($response['xRefNum'] ?? null);
+        if ($invoice === null || $refNum === null) {
+            return $this->createErrorResponse(__('Unexpected response format.'), 'checkout/cart');
         }
-        $payment->save();
 
-        $quote->save();
+        $response['xInvoice'] = $invoice;
+        $response['xRefNum'] = $refNum;
 
-        // Place the order and retrieve the order details
-        $orderId = $this->cartManagementInterface->placeOrder($quote->getId());
+        $verifiedPayload = VerifiedAuthorization::build(
+            ConfigProvider::CODE,
+            $invoice,
+            $refNum,
+            $this->authorizedAmountValidator->getCartAmount($quote)
+        );
+
+        try {
+            // Set the custom reserved order ID and save the quote
+            $quote->setReservedOrderId($response['xInvoice']);
+            $payment = $quote->getPayment();
+            /** @var $payment \Magento\Sales\Model\Order\Payment */
+            $payment->setTransactionId($response['xRefNum']);
+            $payment->setLastTransId($response['xRefNum']);
+            $payment->setIsTransactionClosed(false);
+            // Set payment additional information
+            foreach ($this->additionalInformationMapping as $item) {
+                if (!isset($response[$item])) {
+                    continue;
+                }
+                $payment->setAdditionalInformation($item, $response[$item]);
+            }
+            $payment->save();
+
+            $quote->save();
+
+            $this->_checkoutSession->setData(VerifiedAuthorization::SESSION_KEY, $verifiedPayload);
+
+            // Place the order and retrieve the order details
+            $orderId = $this->cartManagementInterface->placeOrder($quote->getId());
+        } finally {
+            $this->_checkoutSession->unsetData(VerifiedAuthorization::SESSION_KEY);
+        }
+
         $order = $this->orderFactory->create()->load($orderId);
         $this->updateOrderDetails($order, $response);
 
@@ -334,6 +357,23 @@ class VerifyThreeDS extends Action implements HttpPostActionInterface
             'checkout/onepage/success',
             $order
         );
+    }
+
+    /**
+     * Normalize a required string or integer identifier, returning null if invalid or empty.
+     *
+     * @param mixed $value
+     * @return string|null
+     */
+    private function extractNonEmptyIdentifier($value): ?string
+    {
+        if (!is_string($value) && !is_int($value)) {
+            return null;
+        }
+
+        $trimmed = trim((string) $value);
+
+        return $trimmed === '' ? null : $trimmed;
     }
 
     /**

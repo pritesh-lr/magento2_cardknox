@@ -5,6 +5,7 @@ namespace CardknoxDevelopment\Cardknox\Gateway\Command;
 use Magento\Payment\Gateway\Validator\ResultInterface;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Payment\Gateway\CommandInterface;
+use Magento\Payment\Gateway\Data\PaymentDataObjectInterface;
 use Magento\Payment\Gateway\ErrorMapper\ErrorMessageMapperInterface;
 use Magento\Payment\Gateway\Http\ClientException;
 use Magento\Payment\Gateway\Http\ClientInterface;
@@ -14,6 +15,8 @@ use Magento\Payment\Gateway\Request\BuilderInterface;
 use Magento\Payment\Gateway\Response\HandlerInterface;
 use Magento\Payment\Gateway\Validator\ValidatorInterface;
 use CardknoxDevelopment\Cardknox\Gateway\Config\Config as SystemConfig;
+use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\VerifiedAuthorization;
+use Magento\Sales\Api\Data\OrderPaymentInterface;
 use Psr\Log\LoggerInterface;
 use Magento\Checkout\Model\Session;
 
@@ -109,15 +112,15 @@ class GatewayCommand implements CommandInterface
      */
     public function execute(array $commandSubject)
     {
+        $verifiedPayload = $this->checkoutSession->getData(VerifiedAuthorization::SESSION_KEY, true);
+        if ($verifiedPayload !== null && $this->shouldSkipVerifiedAuthorization($verifiedPayload, $commandSubject)) {
+            return;
+        }
+
         // @TODO implement exceptions catching
         $transferO = $this->transferFactory->create(
             $this->requestBuilder->build($commandSubject)
         );
-
-        if ($this->checkoutSession->getSkipValidation()) {
-            $this->checkoutSession->unsSkipValidation(); // Clear the flag to avoid future issues
-            return ''; // Assume validation passes
-        }
 
         $response = $this->client->placeRequest($transferO);
         if ($this->validator !== null) {
@@ -135,6 +138,54 @@ class GatewayCommand implements CommandInterface
                 $response
             );
         }
+    }
+
+    /**
+     * Decide whether to skip the gateway request for a verified 3DS authorization.
+     *
+     * Throws when the payload identifies the current transaction but the amount differs,
+     * preventing both an under-authorized order and an accidental second charge.
+     *
+     * @param mixed $verifiedPayload
+     * @param array $commandSubject
+     * @return bool
+     * @throws LocalizedException
+     */
+    private function shouldSkipVerifiedAuthorization($verifiedPayload, array $commandSubject): bool
+    {
+        $paymentDO = $commandSubject['payment'] ?? null;
+        $order = $paymentDO instanceof PaymentDataObjectInterface ? $paymentDO->getOrder() : null;
+        $payment = $paymentDO instanceof PaymentDataObjectInterface ? $paymentDO->getPayment() : null;
+        $method = $payment instanceof OrderPaymentInterface ? (string) $payment->getMethod() : '';
+        $incrementId = (string) ($order?->getOrderIncrementId() ?? '');
+        $rawRefNum = $payment !== null ? $payment->getAdditionalInformation('xRefNum') : '';
+        $refNum = is_string($rawRefNum) || is_int($rawRefNum) ? (string) $rawRefNum : '';
+        $requestedAmount = $commandSubject['amount'] ?? null;
+
+        if (!VerifiedAuthorization::isSameTransaction($verifiedPayload, $method, $incrementId, $refNum)) {
+            return false;
+        }
+
+        if (VerifiedAuthorization::matches($verifiedPayload, $method, $incrementId, $refNum, $requestedAmount)) {
+            return true;
+        }
+
+        $this->logger->critical(
+            'Sola 3DS amount mismatch during order placement.',
+            [
+                'increment_id' => trim($incrementId),
+                'ref_num' => trim($refNum),
+                'verified_amount' => VerifiedAuthorization::formatAmount($verifiedPayload['amount']) ?? '',
+                'requested_amount' => VerifiedAuthorization::formatAmount($requestedAmount) ?? '',
+            ]
+        );
+
+        throw new LocalizedException(
+            __(
+                'The order total changed after 3D Secure verification. '
+                . 'Please review your cart and place the order again.'
+            )
+        );
     }
 
     /**

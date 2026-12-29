@@ -8,6 +8,8 @@ use CardknoxDevelopment\Cardknox\Controller\Index\VerifyThreeDS;
 use CardknoxDevelopment\Cardknox\Gateway\Config\Config;
 use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\AmountMismatchHandler;
 use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\AuthorizedAmountValidator;
+use CardknoxDevelopment\Cardknox\Model\ThreeDSecure\VerifiedAuthorization;
+use CardknoxDevelopment\Cardknox\Model\Ui\ConfigProvider;
 use Magento\Checkout\Model\Session;
 use Magento\Framework\App\Action\Context;
 use Magento\Framework\App\ProductMetadataInterface;
@@ -29,6 +31,7 @@ use Magento\Sales\Model\Order\Payment\Transaction\BuilderInterface;
 use Magento\Sales\Model\OrderFactory;
 use Magento\Store\Api\Data\StoreInterface;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
@@ -61,10 +64,13 @@ class VerifyThreeDSTest extends TestCase
     /** @var VerifyThreeDS */
     private $controller;
 
+    /** @var Curl&MockObject */
+    private $curl;
+
     /** @var array */
     private $jsonData = [];
 
-    /** @var string[] */
+    /** @var array<int, array{0: string, 1: array}> */
     private $sessionCalls = [];
 
     protected function setUp(): void
@@ -75,13 +81,14 @@ class VerifyThreeDSTest extends TestCase
         $this->payment = $this->createPaymentMock();
         $this->quote = $this->createQuoteMock();
         $this->session = $this->createSessionMock();
+        $this->curl = $this->createCurlMock();
 
         $this->controller = (new ObjectManager($this))->getObject(
             VerifyThreeDS::class,
             [
                 'context' => $this->createContextMock(),
                 'resultJsonFactory' => $this->createJsonFactoryMock(),
-                'curl' => $this->createCurlMock(),
+                'curl' => $this->curl,
                 'orderFactory' => $this->createOrderFactoryMock(),
                 'checkoutSession' => $this->session,
                 'orderRepository' => $this->createMock(OrderRepositoryInterface::class),
@@ -99,6 +106,7 @@ class VerifyThreeDSTest extends TestCase
     public function testItPlacesTheOrderWhenTheApprovedAmountMatchesTheCartTotal(): void
     {
         $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
         $this->cartManagement->expects($this->once())
             ->method('placeOrder')
             ->with(self::QUOTE_ID)
@@ -107,6 +115,106 @@ class VerifyThreeDSTest extends TestCase
         $this->controller->execute();
 
         $this->assertTrue($this->jsonData['success']);
+    }
+
+    public function testItStoresScopedVerifiedPayloadAndClearsItAfterPlaceOrderSucceeds(): void
+    {
+        $this->curl = $this->createCurlMock(
+            'xResult=A&xInvoice=%20000000123%20&xRefNum=%209001%20&xAuthAmount=25.00'
+        );
+        $this->rebuildController();
+
+        $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
+        $this->quote->expects($this->once())->method('setReservedOrderId')->with('000000123');
+        $this->cartManagement->expects($this->once())
+            ->method('placeOrder')
+            ->with(self::QUOTE_ID)
+            ->willReturnCallback(function (): int {
+                $this->assertContains(
+                    [
+                        'setData',
+                        [
+                            VerifiedAuthorization::SESSION_KEY,
+                            [
+                                'method' => ConfigProvider::CODE,
+                                'increment_id' => '000000123',
+                                'ref_num' => '9001',
+                                'amount' => self::CART_AMOUNT,
+                            ],
+                        ],
+                    ],
+                    $this->sessionCalls
+                );
+
+                return self::ORDER_ID;
+            });
+
+        $this->controller->execute();
+
+        $sessionMethodNames = array_column($this->sessionCalls, 0);
+        $this->assertNotContains('setSkipValidation', $sessionMethodNames);
+        $setIndex = array_search('setData', $sessionMethodNames, true);
+        $unsetIndex = array_search('unsetData', $sessionMethodNames, true);
+        $this->assertIsInt($setIndex);
+        $this->assertIsInt($unsetIndex);
+        $this->assertGreaterThan($setIndex, $unsetIndex);
+        $this->assertSame([VerifiedAuthorization::SESSION_KEY], $this->sessionCalls[$unsetIndex][1]);
+    }
+
+    public function testItClearsVerifiedPayloadInFinallyWhenPlaceOrderThrows(): void
+    {
+        $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
+        $this->cartManagement->expects($this->once())
+            ->method('placeOrder')
+            ->willThrowException(new \RuntimeException('placeOrder failed'));
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->jsonData['success']);
+        $this->assertContains(
+            ['unsetData', [VerifiedAuthorization::SESSION_KEY]],
+            $this->sessionCalls
+        );
+    }
+
+    public function testItDoesNotSetVerifiedPayloadAndStillClearsInFinallyWhenPaymentSaveThrows(): void
+    {
+        $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
+        $this->payment->expects($this->once())
+            ->method('save')
+            ->willThrowException(new \RuntimeException('save failed'));
+        $this->cartManagement->expects($this->never())->method('placeOrder');
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->jsonData['success']);
+        $this->assertNotContains('setData', array_column($this->sessionCalls, 0));
+        $this->assertContains(
+            ['unsetData', [VerifiedAuthorization::SESSION_KEY]],
+            $this->sessionCalls
+        );
+    }
+
+    public function testItDoesNotSetVerifiedPayloadAndStillClearsInFinallyWhenQuoteSaveThrows(): void
+    {
+        $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
+        $this->quote->expects($this->once())
+            ->method('save')
+            ->willThrowException(new \RuntimeException('quote save failed'));
+        $this->cartManagement->expects($this->never())->method('placeOrder');
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->jsonData['success']);
+        $this->assertNotContains('setData', array_column($this->sessionCalls, 0));
+        $this->assertContains(
+            ['unsetData', [VerifiedAuthorization::SESSION_KEY]],
+            $this->sessionCalls
+        );
     }
 
     public function testItDoesNotPlaceTheOrderWhenTheApprovedAmountDiffersFromTheCartTotal(): void
@@ -153,16 +261,78 @@ class VerifyThreeDSTest extends TestCase
 
         $this->controller->execute();
 
-        $this->assertNotContains('setSkipValidation', $this->sessionCalls);
+        $sessionMethodNames = array_column($this->sessionCalls, 0);
+        $this->assertNotContains('setSkipValidation', $sessionMethodNames);
+        $this->assertNotContains('setData', $sessionMethodNames);
     }
 
     public function testItDoesNotCallTheMismatchHandlerWhenAmountsMatch(): void
     {
         $this->validator->method('isMatch')->willReturn(true);
+        $this->validator->method('getCartAmount')->with($this->quote)->willReturn(self::CART_AMOUNT);
         $this->cartManagement->method('placeOrder')->willReturn(self::ORDER_ID);
         $this->handler->expects($this->never())->method('handle');
 
         $this->controller->execute();
+    }
+
+    #[DataProvider('invalidIdentifierBodyProvider')]
+    public function testItReturnsErrorWithoutSettingSessionDataOrModifyingQuoteWhenIdentifierIsInvalid(
+        string $responseBody
+    ): void {
+        $this->curl = $this->createCurlMock($responseBody);
+        $this->rebuildController();
+
+        $this->validator->method('isMatch')->willReturn(true);
+        $this->quote->expects($this->never())->method('setReservedOrderId');
+        $this->quote->expects($this->never())->method('save');
+        $this->payment->expects($this->never())->method('save');
+        $this->cartManagement->expects($this->never())->method('placeOrder');
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->jsonData['success']);
+        $this->assertSame('url/checkout/cart', $this->jsonData['redirect']);
+        $this->assertNotContains('setData', array_column($this->sessionCalls, 0));
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function invalidIdentifierBodyProvider(): array
+    {
+        return [
+            'missing invoice' => ['xResult=A&xRefNum=9001&xAuthAmount=25.00'],
+            'empty invoice' => ['xResult=A&xInvoice=&xRefNum=9001&xAuthAmount=25.00'],
+            'whitespace invoice' => ['xResult=A&xInvoice=%20%20&xRefNum=9001&xAuthAmount=25.00'],
+            'array invoice' => ['xResult=A&xInvoice[]=000000123&xRefNum=9001&xAuthAmount=25.00'],
+            'missing refNum' => ['xResult=A&xInvoice=000000123&xAuthAmount=25.00'],
+            'empty refNum' => ['xResult=A&xInvoice=000000123&xRefNum=&xAuthAmount=25.00'],
+            'whitespace refNum' => ['xResult=A&xInvoice=000000123&xRefNum=%20%20&xAuthAmount=25.00'],
+            'array refNum' => ['xResult=A&xInvoice=000000123&xRefNum[]=9001&xAuthAmount=25.00'],
+        ];
+    }
+
+    private function rebuildController(): void
+    {
+        $this->controller = (new ObjectManager($this))->getObject(
+            VerifyThreeDS::class,
+            [
+                'context' => $this->createContextMock(),
+                'resultJsonFactory' => $this->createJsonFactoryMock(),
+                'curl' => $this->curl,
+                'orderFactory' => $this->createOrderFactoryMock(),
+                'checkoutSession' => $this->session,
+                'orderRepository' => $this->createMock(OrderRepositoryInterface::class),
+                'config' => $this->createConfigMock(),
+                'productMetadata' => $this->createMock(ProductMetadataInterface::class),
+                'cartManagementInterface' => $this->cartManagement,
+                'logger' => $this->createMock(Logger::class),
+                'transactionBuilder' => $this->createTransactionBuilderMock(),
+                'authorizedAmountValidator' => $this->validator,
+                'amountMismatchHandler' => $this->handler,
+            ]
+        );
     }
 
     private function createPaymentMock(): Payment&MockObject
@@ -202,8 +372,8 @@ class VerifyThreeDSTest extends TestCase
             ->getMock();
         $session->method('getQuote')->willReturn($this->quote);
         $session->method('__call')->willReturnCallback(
-            function (string $name) use (&$session) {
-                $this->sessionCalls[] = $name;
+            function (string $name, array $args) use (&$session) {
+                $this->sessionCalls[] = [$name, $args];
 
                 return $session;
             }
@@ -240,12 +410,11 @@ class VerifyThreeDSTest extends TestCase
         return $factory;
     }
 
-    private function createCurlMock(): Curl&MockObject
-    {
+    private function createCurlMock(
+        string $body = 'xResult=A&xInvoice=000000123&xRefNum=9001&xAuthAmount=25.00'
+    ): Curl&MockObject {
         $curl = $this->createMock(Curl::class);
-        $curl->method('getBody')->willReturn(
-            'xResult=A&xInvoice=000000123&xRefNum=9001&xAuthAmount=25.00'
-        );
+        $curl->method('getBody')->willReturn($body);
 
         return $curl;
     }
